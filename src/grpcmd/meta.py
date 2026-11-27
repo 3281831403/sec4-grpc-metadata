@@ -13,28 +13,36 @@ DEFAULT_RESERVED_PREFIXES = ("grpc-",)
 DEFAULT_AUTH_KEY = "authorization"
 DEFAULT_AUTH_SCHEME = "Bearer"
 
+_ALLOWED_KEY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz0123456789._-"
+)
+
 
 def normalize_key(key):
     """Return the canonical form of a metadata key.
 
-    Raises TypeError for non-string keys and ValueError for keys that cannot
-    appear on the wire.
+    Keys are lower-cased and restricted to lower-case letters, digits, dots,
+    underscores and hyphens.  Raises TypeError for non-string keys and
+    ValueError for keys that cannot appear on the wire.
     """
     if not isinstance(key, str):
         raise TypeError("metadata key must be a string")
     if not key:
         raise ValueError("metadata key must not be empty")
-    if any(character.isspace() for character in key):
-        raise ValueError("metadata key must not contain whitespace")
-    return key
+    normalized = key.lower()
+    if any(character not in _ALLOWED_KEY_CHARS for character in normalized):
+        raise ValueError("metadata key contains illegal characters: " + repr(key))
+    return normalized
 
 
 def parse_metadata(pairs):
-    """Parse key and value pairs into a mapping of key to value list."""
+    """Parse key and value pairs into a mapping of key to value list.
+
+    Repeated keys are merged in submission order; an illegal key aborts
+    parsing instead of being silently dropped.
+    """
     metadata = {}
     for key, value in pairs:
-        if not key:
-            continue
         normalized = normalize_key(key)
         if not isinstance(value, (str, bytes)):
             raise TypeError("metadata value must be str or bytes")
@@ -43,49 +51,75 @@ def parse_metadata(pairs):
 
 
 def merge_values(existing, incoming):
-    """Combine the values of a repeated metadata key."""
-    return list(incoming) if incoming else list(existing or [])
+    """Combine the values of a repeated metadata key, preserving order."""
+    return list(existing or []) + list(incoming or [])
 
 
 def check_reserved(key, policy):
     """Return True when the key may be exposed to the application."""
     policy = policy or {}
-    reserved = policy.get("reserved_keys", ())
-    return key not in reserved
+    prefixes = policy.get("reserved_prefixes", DEFAULT_RESERVED_PREFIXES)
+    return not any(key.startswith(prefix) for prefix in prefixes)
 
 
 def check_length(value, policy):
-    """Return True when the value fits within the policy size limit."""
+    """Return True when the value fits within the policy size limit.
+
+    Length is measured in bytes: strings are encoded as UTF-8 first while
+    byte strings are measured directly.
+    """
     policy = policy or {}
     limit = policy.get("max_value_bytes", DEFAULT_MAX_VALUE_BYTES)
     if isinstance(value, bytes):
-        return len(value.decode("utf-8", "replace")) <= limit
-    return True
+        size = len(value)
+    elif isinstance(value, str):
+        size = len(value.encode("utf-8"))
+    else:
+        raise TypeError("metadata value must be str or bytes")
+    return size <= limit
 
 
 def authorize(meta, policy):
-    """Return True when the request carries acceptable credentials."""
+    """Return True when the request carries acceptable credentials.
+
+    Every value attached to the authorization key after merging must pass,
+    so a repeated key can never smuggle an empty or mismatched credential
+    past the check.
+    """
     policy = policy or {}
-    auth_key = policy.get("auth_key", DEFAULT_AUTH_KEY)
+    try:
+        auth_key = normalize_key(policy.get("auth_key", DEFAULT_AUTH_KEY))
+    except (TypeError, ValueError):
+        return False
     scheme = policy.get("auth_scheme", DEFAULT_AUTH_SCHEME)
     expected = policy.get("auth_token")
-    values = meta.get(auth_key)
+
+    values = (meta or {}).get(auth_key)
     if isinstance(values, (str, bytes)):
         values = [values]
     if not values:
         return False
-    value = values[0]
-    if not isinstance(value, str):
-        return False
+
     prefix = scheme + " "
-    if not value.startswith(prefix):
-        return False
-    token = value[len(prefix) :]
-    if not token:
-        return False
-    if expected is not None and token != expected:
-        return False
+    for value in values:
+        if not isinstance(value, str):
+            return False
+        if not value.startswith(prefix):
+            return False
+        token = value[len(prefix) :]
+        if not token:
+            return False
+        if expected is not None and token != expected:
+            return False
     return True
+
+
+def _as_value_list(values):
+    if isinstance(values, (str, bytes)):
+        return [values]
+    if isinstance(values, (list, tuple)):
+        return list(values)
+    return [values]
 
 
 def _check_metadata(meta, policy):
@@ -98,11 +132,9 @@ def _check_metadata(meta, policy):
         except (TypeError, ValueError):
             problems.append("invalid metadata key: " + repr(key))
             continue
-        if isinstance(values, (str, bytes)):
-            values = [values]
-        elif not isinstance(values, (list, tuple)):
-            values = [values]
-        for value in values:
+        if not check_reserved(normalized, policy):
+            problems.append("reserved metadata key: " + normalized)
+        for value in _as_value_list(values):
             if not isinstance(value, (str, bytes)):
                 problems.append("invalid metadata value for key " + normalized)
             elif not check_length(value, policy):
@@ -110,17 +142,25 @@ def _check_metadata(meta, policy):
     return problems
 
 
-def validate_metadata(meta):
-    """Return the list of problems found in a metadata mapping."""
-    return _check_metadata(meta, {})
+def validate_metadata(meta, policy=None):
+    """Return the list of problems found in a metadata mapping.
+
+    Covers illegal keys, reserved prefixes and over-length values using the
+    supplied policy or the service defaults.
+    """
+    return _check_metadata(meta, policy or {})
 
 
 def metadata_batch(requests, policy):
-    """Validate a batch of requests and return problems per request id."""
+    """Validate a batch of requests and return problems per request id.
+
+    Each request is checked against its own metadata; requests never share
+    state with one another.
+    """
     results = {}
-    merged = {}
     for index, request in enumerate(requests or []):
         request_id = request.get("id", str(index))
-        merged.update(request.get("metadata") or {})
-        results[request_id] = _check_metadata(merged, policy)
+        results[request_id] = _check_metadata(
+            request.get("metadata") or {}, policy
+        )
     return results
